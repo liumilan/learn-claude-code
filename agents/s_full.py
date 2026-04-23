@@ -65,6 +65,8 @@ TRANSCRIPT_DIR = WORKDIR / ".transcripts"
 TOKEN_THRESHOLD = 100000
 POLL_INTERVAL = 5
 IDLE_TIMEOUT = 60
+KEEP_RECENT = 3
+PRESERVE_RESULT_TOOLS = {"read_file"}
 
 VALID_MSG_TYPES = {"message", "broadcast", "shutdown_request",
                    "shutdown_response", "plan_approval_response"}
@@ -228,17 +230,31 @@ def estimate_tokens(messages: list) -> int:
     return len(json.dumps(messages, default=str)) // 4
 
 def microcompact(messages: list):
-    indices = []
-    for i, msg in enumerate(messages):
+    tool_results = []
+    for msg_idx, msg in enumerate(messages):
         if msg["role"] == "user" and isinstance(msg.get("content"), list):
-            for part in msg["content"]:
+            for part_idx, part in enumerate(msg["content"]):
                 if isinstance(part, dict) and part.get("type") == "tool_result":
-                    indices.append(part)
-    if len(indices) <= 3:
+                    tool_results.append((msg_idx, part_idx, part))
+    if len(tool_results) <= KEEP_RECENT:
         return
-    for part in indices[:-3]:
-        if isinstance(part.get("content"), str) and len(part["content"]) > 100:
-            part["content"] = "[cleared]"
+    tool_name_map = {}
+    for msg in messages:
+        if msg["role"] == "assistant":
+            content = msg.get("content", [])
+            if isinstance(content, list):
+                for block in content:
+                    if hasattr(block, "type") and block.type == "tool_use":
+                        tool_name_map[block.id] = block.name
+    to_clear = tool_results[:-KEEP_RECENT]
+    for _, _, result in to_clear:
+        if not isinstance(result.get("content"), str) or len(result["content"]) <= 100:
+            continue
+        tool_id = result.get("tool_use_id", "")
+        tool_name = tool_name_map.get(tool_id, "unknown")
+        if tool_name in PRESERVE_RESULT_TOOLS:
+            continue
+        result["content"] = f"[Previous: used {tool_name}]"
 
 def auto_compact(messages: list) -> list:
     TRANSCRIPT_DIR.mkdir(exist_ok=True)
@@ -469,6 +485,8 @@ class TeammateManager:
                 if inbox_messages:
                     combined_inbox = "\n\n".join(inbox_messages)
                     append_user_message(messages, combined_inbox)
+                # Ensure strict message alternation before LLM call
+                ensure_message_alternation(messages)
                 try:
                     response = client.messages.create(
                         model=MODEL, system=sys_prompt, messages=messages,
@@ -679,6 +697,22 @@ def append_user_message(messages: list, content: str):
         messages.append({"role": "user", "content": content})
 
 
+def ensure_message_alternation(messages: list):
+    if len(messages) < 2:
+        return
+    fixed_messages = [messages[0]]
+    for i in range(1, len(messages)):
+        prev = fixed_messages[-1]
+        curr = messages[i]
+        if prev["role"] == curr["role"]:
+            if prev["role"] == "user":
+                fixed_messages.append({"role": "assistant", "content": "[placeholder]"})
+            else:
+                fixed_messages.append({"role": "user", "content": "[placeholder]"})
+        fixed_messages.append(curr)
+    messages[:] = fixed_messages
+
+
 # === SECTION: agent_loop ===
 def agent_loop(messages: list):
     rounds_without_todo = 0
@@ -713,6 +747,8 @@ def agent_loop(messages: list):
                     last_msg["content"].append({"type": "text", "text": combined_content})
             else:
                 messages.append({"role": "user", "content": combined_content})
+        # Ensure strict message alternation before LLM call
+        ensure_message_alternation(messages)
         # LLM call
         response = client.messages.create(
             model=MODEL, system=SYSTEM, messages=messages,
