@@ -456,11 +456,19 @@ class TeammateManager:
             # -- WORK PHASE --
             for _ in range(50):
                 inbox = self.bus.read_inbox(name)
+                inbox_messages = []
+                has_shutdown = False
                 for msg in inbox:
                     if msg.get("type") == "shutdown_request":
-                        self._set_status(name, "shutdown")
-                        return
-                    messages.append({"role": "user", "content": json.dumps(msg)})
+                        has_shutdown = True
+                        break
+                    inbox_messages.append(json.dumps(msg))
+                if has_shutdown:
+                    self._set_status(name, "shutdown")
+                    return
+                if inbox_messages:
+                    combined_inbox = "\n\n".join(inbox_messages)
+                    append_user_message(messages, combined_inbox)
                 try:
                     response = client.messages.create(
                         model=MODEL, system=sys_prompt, messages=messages,
@@ -500,11 +508,19 @@ class TeammateManager:
                 time.sleep(POLL_INTERVAL)
                 inbox = self.bus.read_inbox(name)
                 if inbox:
+                    inbox_messages = []
+                    has_shutdown = False
                     for msg in inbox:
                         if msg.get("type") == "shutdown_request":
-                            self._set_status(name, "shutdown")
-                            return
-                        messages.append({"role": "user", "content": json.dumps(msg)})
+                            has_shutdown = True
+                            break
+                        inbox_messages.append(json.dumps(msg))
+                    if has_shutdown:
+                        self._set_status(name, "shutdown")
+                        return
+                    if inbox_messages:
+                        combined_inbox = "\n\n".join(inbox_messages)
+                        append_user_message(messages, combined_inbox)
                     resume = True
                     break
                 unclaimed = []
@@ -520,8 +536,9 @@ class TeammateManager:
                         messages.insert(0, {"role": "user", "content":
                             f"<identity>You are '{name}', role: {role}, team: {team_name}.</identity>"})
                         messages.insert(1, {"role": "assistant", "content": f"I am {name}. Continuing."})
-                    messages.append({"role": "user", "content":
-                        f"<auto-claimed>Task #{task['id']}: {task['subject']}\n{task.get('description', '')}</auto-claimed>"})
+                    # Use append_user_message to avoid consecutive user messages
+                    auto_claimed_content = f"<auto-claimed>Task #{task['id']}: {task['subject']}\n{task.get('description', '')}</auto-claimed>"
+                    append_user_message(messages, auto_claimed_content)
                     messages.append({"role": "assistant", "content": f"Claimed task #{task['id']}. Working on it."})
                     resume = True
                     break
@@ -648,6 +665,18 @@ TOOLS = [
     {"name": "claim_task", "description": "Claim a task from the board.",
      "input_schema": {"type": "object", "properties": {"task_id": {"type": "integer"}}, "required": ["task_id"]}},
 ]
+
+
+# === SECTION: message_utils ===
+def append_user_message(messages: list, content: str):
+    if messages and messages[-1]["role"] == "user":
+        last_msg = messages[-1]
+        if isinstance(last_msg["content"], str):
+            last_msg["content"] = last_msg["content"] + "\n\n" + content
+        elif isinstance(last_msg["content"], list):
+            last_msg["content"].append({"type": "text", "text": content})
+    else:
+        messages.append({"role": "user", "content": content})
 
 
 # === SECTION: agent_loop ===
